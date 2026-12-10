@@ -14,6 +14,11 @@ class Config:
     heads: int = 4
     layers: int = 2
     dropout: float = 0.0
+    # 아래 값은 variants/의 변형 구조에서만 사용합니다. dense 모델은 무시합니다.
+    experts: int = 4          # MoE: 층마다 둔 expert 수
+    active_experts: int = 2   # MoE: 토큰마다 실제로 계산하는 expert 수
+    loops: int = 2            # Looped, MoLT-KV, U-MoLT: 반복 횟수
+    decoder_layers: int = 2   # U-MoLT: 디코더 층 수 (layers는 인코더 층 수)
 
 '''
 model architecture 

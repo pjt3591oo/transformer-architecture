@@ -11,6 +11,8 @@ Q·K·V, 마스킹, Softmax, 가중합을 직접 계산하는 **decoder-only 언
 | model.py | 직접 구현한 인과적 멀티 헤드 어텐션, 블록, 모델, 생성 루프 |
 | run.py | 학습, 검증, 체크포인트 저장/불러오기, 생성, 동작 확인 CLI |
 | lora.py | 직접 구현한 LoRA: LoRALinear, 모델에 붙이기, A·B만 저장하기, 병합 |
+| variants/ | dense 모델을 기준으로 바꾼 네 구조. 구조마다 파일 하나: moe.py, looped.py, molt.py, umolt.py |
+| variants/common.py, \_\_init\_\_.py | 공통 도구, 구조 이름 → 클래스 등록(`build_model`)과 동작 확인 |
 | make_corpus.py | 360개의 실습용 문장 생성 |
 | make_finetune_corpus.py | LoRA 파인튜닝용 문장 90개 생성 |
 | finetune.txt | LoRA 파인튜닝에 사용한 UTF-8 데이터 |
@@ -266,10 +268,79 @@ KV cache, FlashAttention, GQA, MoE, 분산 학습은 넣지 않았습니다. 생
 
 CPU 스레드 기본값은 2입니다. 작은 모델은 스레드를 과하게 늘리면 느려질 수 있습니다. 실행 시간과 확률적 출력은 하드웨어/라이브러리 버전에 따라 달라질 수 있습니다.
 
+## 11. 다른 구조로 바꿔 보기: MoE, Looped, MoLT-KV, U-MoLT
+
+`model.py`의 dense 모델을 기준으로, `variants/` 폴더에 네 가지 구조를 같은 인터페이스로, 구조마다 파일 하나씩 구현했습니다. 한 층 안에서 파라미터를 얼마나 쓰는지(Dense, MoE)와 층 묶음을 어떻게 반복하는지(Looped, MoLT-KV, U-MoLT)가 서로 다른 축입니다.
+
+| `--arch` | 파일 · 클래스 | dense와 다른 점 |
+| --- | --- | --- |
+| dense | model.py · MiniGPT | 기준 구조 |
+| moe | variants/moe.py · MoEGPT | FFN 자리에 라우터와 expert 묶음. 토큰마다 상위 `--active-experts`개만 계산 |
+| looped | variants/looped.py · LoopedGPT | 같은 블록 묶음을 `--loops`번 통과. 블록 출력이 블록 입구로 되돌아감 |
+| molt | variants/molt.py · MoLTGPT | 루프마다 임베딩에서 다시 시작하고, 직전 루프 출력으로 만든 메모리 KV를 읽음(MoLA) |
+| umolt | variants/umolt.py · UMoLT | MoLT-KV 인코더가 메모리를 쌓고, cross-attention만 있는 디코더가 읽어서 예측 |
+
+```bash
+python run.py check
+python run.py train --device cpu --arch moe --out runs/moe
+python run.py train --device cpu --arch umolt --loops 2 --decoder-layers 2 --out runs/umolt
+python run.py generate --device cpu --checkpoint runs/umolt/model.pt --decoding mol
+
+uv run run.py check
+uv run run.py train --device cpu --arch moe --out runs/moe
+uv run run.py train --device cpu --arch umolt --loops 2 --decoder-layers 2 --out runs/umolt
+uv run run.py generate --device cpu --checkpoint runs/umolt/model.pt --decoding mol
+```
+
+체크포인트에 구조 이름이 함께 저장되므로 `generate`에는 `--arch`를 주지 않습니다. `--out`을 생략하면 제공된 `artifacts`의 dense 체크포인트를 덮어씁니다.
+
+`--decoding`은 molt, umolt 전용입니다.
+
+| 값 | 동작 |
+| --- | --- |
+| fixed (기본) | 토큰마다 `loops`번 통과 |
+| mol | 토큰마다 1번 통과. 프롬프트도 한 토큰씩 처리하며, 앞선 위치가 남긴 메모리 KV 캐시를 읽음 |
+| hybrid | 프롬프트는 `loops`번의 병렬 통과로 처리하고, 생성은 mol로 진행 |
+
+### 11.1 MoLA가 읽는 것
+
+위치 t, 층 l의 query는 두 묶음을 이어 붙여 Softmax를 한 번만 계산합니다.
+
+- 깊이 슬롯: 현재 루프에서 같은 위치 t의 0..l층이 만든 로컬 KV. 자기 자신의 정보는 여기로 들어옵니다.
+- 시퀀스 KV: 앞선 위치 j < t만 봅니다. 첫 루프에서는 이 층의 로컬 KV, 둘째 루프부터는 직전 루프 출력에서 이 층의 `memory_kv`로 만든 메모리 KV입니다.
+
+학습할 때는 모든 루프 출력에 다음 토큰 loss를 걸고 뒤 루프일수록 크게 반영합니다(2루프면 `(L1 + 2·L2) / 3`). 검증과 생성은 마지막 루프만 사용합니다.
+
+### 11.2 실제 실행 결과
+
+기본 설정(2층, 64차원, 1200단계, CPU)으로 같은 데이터에 학습한 결과입니다. umolt는 인코더 2층과 디코더 2층입니다.
+
+| 구조 | 파라미터 | 가장 낮은 검증 loss | 학습 시간 |
+| --- | --- | --- | --- |
+| dense | 112,000 | 0.3879 | 6.0초 |
+| moe | 311,040 | 0.3840 | 11.9초 |
+| looped | 112,000 | 0.3864 | 10.7초 |
+| molt | 128,384 | 0.3824 | 14.7초 |
+| umolt | 227,968 | 0.3807 | 25.2초 |
+
+검증 loss 차이는 0.01 이내입니다. 데이터가 작은 합성 문장이라 어느 구조든 금방 같은 수준에 도달하므로, 이 표로 구조의 우열을 판단할 수는 없습니다. 구조별 계산 흐름을 코드로 확인하는 용도입니다.
+
+### 11.3 줄인 부분
+
+MoLT 계열은 [논문 코드 저장소](https://github.com/hustvl/MoLT)의 구현 안내를 따랐고, 논문 본문의 수식은 직접 대조하지 못했습니다.
+
+- RoPE, RMSNorm, GQA, SwiGLU 대신 이 저장소의 학습형 위치 임베딩, LayerNorm, GELU를 씁니다.
+- 원 구현은 MoLA 층과 일반 self-attention 층을 섞지만, 여기서는 인코더의 모든 층이 MoLA 층입니다.
+- MoLT-R은 구현하지 않았습니다.
+- MoE에는 expert 쏠림을 막는 load balancing 보조 loss가 없습니다. 선택되지 않은 expert를 건너뛰는 흐름은 구현했지만, 토큰 수가 적어 속도 이득은 없습니다.
+- 학습형 위치 임베딩이 `context`까지만 있어서, mol/hybrid 생성은 창이 차면 뒤쪽 절반으로 캐시를 다시 만듭니다.
+- LoRA 파인튜닝은 dense, moe, looped에서 `qkv`, `proj` 이름이 그대로 맞습니다. molt, umolt는 어텐션 층 이름이 달라(`q`, `local_kv`, `memory_kv`, `enc_kv`) `--targets`를 직접 지정해야 하며, 이 조합은 실행해 보지 않았습니다.
+
 ## 참고
 
 - [Attention Is All You Need](https://arxiv.org/abs/1706.03762)
 - [LoRA: Low-Rank Adaptation of Large Language Models](https://arxiv.org/abs/2106.09685)
+- [Mixture-of-Loops Transformer](https://arxiv.org/abs/2611.34923)
 - [PyTorch CrossEntropyLoss](https://docs.pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html)
 - [PyTorch multinomial](https://docs.pytorch.org/docs/stable/generated/torch.multinomial.html)
 
